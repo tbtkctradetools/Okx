@@ -1,0 +1,96 @@
+name: Build APK
+
+on:
+  push:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 20
+
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: 17
+
+      - name: Build APK (project folder or .zip, auto-detected)
+        run: |
+          set -euo pipefail
+          ROOT="$(pwd)"; WORK="$ROOT/_build"; OUT="$ROOT/output"
+          rm -rf "$WORK"; mkdir -p "$WORK" "$OUT"
+
+          # project folder in repo?
+          PKG="$(find "$ROOT" -name package.json -not -path '*/node_modules/*' -not -path "$WORK/*" -not -path '*/.git/*' 2>/dev/null | head -n1 || true)"
+
+          # otherwise find a .zip anywhere and extract it
+          if [ -z "$PKG" ]; then
+            ZIP="$(find "$ROOT" -iname '*.zip' -not -path '*/node_modules/*' -not -path "$WORK/*" 2>/dev/null | head -n1 || true)"
+            if [ -z "$ZIP" ]; then
+              echo "ERROR: no project folder or .zip found. Files in repo:"
+              find "$ROOT" -not -path '*/.git/*' | head -50
+              exit 1
+            fi
+            echo "Using zip: $ZIP"
+            unzip -q -o "$ZIP" -d "$WORK/src"
+            PKG="$(find "$WORK/src" -name package.json -not -path '*/node_modules/*' | head -n1 || true)"
+            [ -n "$PKG" ] || { echo "ERROR: package.json not found in zip"; exit 1; }
+          fi
+
+          cd "$(dirname "$PKG")"
+          echo "Project dir: $(pwd)"
+
+          # web build
+          npm install --no-audit --no-fund
+          npm run build
+
+          # pick web output folder
+          WEBDIR=""
+          for d in dist build out; do
+            if [ -d "$d" ]; then WEBDIR="$d"; break; fi
+          done
+          [ -n "$WEBDIR" ] || { echo "ERROR: build output folder not found"; exit 1; }
+
+          # Capacitor (Android wrapper)
+          npm install --no-audit --no-fund @capacitor/core@6 @capacitor/cli@6 @capacitor/android@6
+          if ! ls capacitor.config.* >/dev/null 2>&1; then
+            printf '%s\n' '{' '  "appId": "com.okx.footprint",' '  "appName": "OKX Footprint",' "  \"webDir\": \"$WEBDIR\"," '  "plugins": { "CapacitorHttp": { "enabled": true } }' '}' > capacitor.config.json
+          fi
+          [ -d android ] || npx cap add android
+          npx cap sync android
+
+          # Maven Central 429 (Too Many Requests) fix: use Google's mirror first
+          mkdir -p ~/.gradle
+          printf '%s\n' \
+            "def MIRROR = 'https://maven-central.storage-download.googleapis.com/maven2/'" \
+            "allprojects {" \
+            "  buildscript { repositories { maven { url MIRROR } } }" \
+            "  repositories { maven { url MIRROR } }" \
+            "}" > ~/.gradle/init.gradle
+
+          cd android
+          chmod +x gradlew
+          # retry up to 4 times if a download fails
+          ok=0
+          for i in 1 2 3 4; do
+            echo "=== Gradle attempt $i ==="
+            if ./gradlew assembleDebug --no-daemon --refresh-dependencies; then ok=1; break; fi
+            sleep $((i*30))
+          done
+          [ "$ok" = 1 ] || exit 1
+          cp "$(find app/build/outputs/apk/debug -name '*.apk' | head -n1)" "$OUT/OKXFootprint-debug.apk"
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: OKXFootprint-APK
+          path: output/*.apk
+          if-no-files-found: error
